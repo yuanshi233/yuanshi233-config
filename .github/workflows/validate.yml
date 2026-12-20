@@ -6,8 +6,12 @@ on:
 
 jobs:
   repository:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Validate repository
-        run: ./scripts/validate.sh
+      - name: Validate repository and installer
+        shell: bash
+        run: sh scripts/validate.sh

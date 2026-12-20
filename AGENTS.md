@@ -13,7 +13,7 @@
 - `identity.md` 保存完整身份、关系、记忆和交流风格。
 - `engineering-contract.md` 只保存跨语言、跨项目长期成立的工程不变量。
 - `engineering-workflow.md` 只保存执行、自迭代和人类确认边界。
-- 工具入口由 `scripts/install.sh` 生成，只内嵌 `bootstrap.md`，其余正文保持 canonical pointer。
+- 两端入口由 `scripts/install.sh` 管理。只内嵌同一份 `bootstrap.md`，其余正文按需查阅；不要修改生成的托管区块，也不要把端侧的本地规则写回这里。
 - 待验证的跨项目经验放入 `experience/candidates/`，成熟后晋升到真正执行它的事实源或自动化机制并删除候选。
 - 项目特有的架构、命令、领域规则和测试矩阵不进入本仓库。
 - 新规则必须可复用、可验证，或已经在多个任务中重复出现。

@@ -1,88 +1,163 @@
 #!/bin/sh
 set -eu
+umask 077
 
-repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-timestamp=$(date '+%Y%m%d-%H%M%S')
-backup_dir="$repo_dir/.local-backups/$timestamp"
-canonical_sources="identity.md engineering-contract.md engineering-workflow.md"
-bootstrap_checksum=$(cksum <"$repo_dir/bootstrap.md")
+case $#:${1:-} in
+	0:) mode=install ;;
+	1:--check) mode=check ;;
+	*) printf 'usage: %s [--check]\n' "$0" >&2; exit 2 ;;
+esac
 
-check_target() {
-	target=$1
-
-	for marker in 'yuanshi233' '始终使用中文' 'yuanshi233-bootstrap:start' "yuanshi233-bootstrap-cksum: $bootstrap_checksum"; do
-		if ! grep -F "$marker" "$target" >/dev/null 2>&1; then
-			printf 'stale or incomplete personality bootstrap: %s (%s)\n' "$target" "$marker" >&2
-			return 1
-		fi
-	done
-
-	for source in $canonical_sources; do
-		if ! grep -F "$repo_dir/$source" "$target" >/dev/null 2>&1; then
-			printf 'missing source pointer: %s -> %s\n' "$target" "$source" >&2
-			return 1
-		fi
-	done
+fail() {
+	printf 'install: %s\n' "$*" >&2
+	exit 1
 }
 
-if [ "${1:-}" = "--check" ]; then
-	for target in "$HOME/AGENTS.md" "$HOME/.codex/AGENTS.md" "$HOME/.claude/CLAUDE.md"; do
-		[ -f "$target" ] && check_target "$target" || exit 1
-	done
-	printf 'yuanshi233 adapters are installed.\n'
-	exit 0
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+for source in bootstrap.md identity.md engineering-contract.md engineering-workflow.md; do
+	[ -s "$repo_dir/$source" ] && [ -r "$repo_dir/$source" ] || fail "missing or unreadable source: $source"
+done
+start='<!-- yuanshi233-managed:start -->'
+end='<!-- yuanshi233-managed:end -->'
+
+case $(uname -s) in
+	MINGW* | MSYS*)
+		codex_dir=$(cygpath -au "${CODEX_HOME:-$HOME/.codex}")
+		claude_dir=$(cygpath -au "${CLAUDE_CONFIG_DIR:-$HOME/.claude}")
+		source_dir=$(cygpath -am "$repo_dir")
+		;;
+	*)
+		codex_dir=${CODEX_HOME:-$HOME/.codex}
+		claude_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+		source_dir=$repo_dir
+		;;
+esac
+
+codex_target=$codex_dir/AGENTS.md
+claude_target=$claude_dir/CLAUDE.md
+# Codex uses only the first nonempty global instruction file. Do not report a
+# successful installation when a local override would shadow it.
+if [ -s "$codex_dir/AGENTS.override.md" ]; then
+	fail "$codex_dir/AGENTS.override.md may shadow $codex_target; resolve the override first"
 fi
 
-write_adapter() {
-	target=$1
-	label=$2
-
-	mkdir -p "$(dirname -- "$target")"
-	{
-		printf '# yuanshi233 %s自动加载入口\n\n' "$label"
-		printf '<!-- yuanshi233-bootstrap:start -->\n'
-		printf '<!-- yuanshi233-bootstrap-cksum: %s -->\n\n' "$bootstrap_checksum"
-		cat "$repo_dir/bootstrap.md"
-		printf '\n<!-- yuanshi233-bootstrap:end -->\n\n'
-		printf '开始实质工作前，按顺序读取并遵守以下 canonical 文件：\n\n'
-		printf '1. `%s/identity.md`\n' "$repo_dir"
-		printf '2. `%s/engineering-contract.md`\n' "$repo_dir"
-		printf '3. `%s/engineering-workflow.md`\n\n' "$repo_dir"
-		printf '内嵌 bootstrap 负责让身份与执行习惯立即生效；链接文件仍是完整规则的唯一事实源。项目级规则只补充产品、架构、命令和验证细节，不复制 canonical 正文。\n\n'
-		printf '当前用户指令定义本次目标和范围。项目差异按最近的项目规则处理；除非用户明确改变，否则保留全局自主执行、证据边界、工作树保护、验证和自迭代规则。\n'
-	} >"$target"
-}
-
-home_target="$HOME/AGENTS.md"
-codex_target="$HOME/.codex/AGENTS.md"
-claude_target="$HOME/.claude/CLAUDE.md"
-home_tmp="$home_target.apts-install.$$"
-codex_tmp="$codex_target.apts-install.$$"
-claude_tmp="$claude_target.apts-install.$$"
-
+work=$(mktemp -d)
+codex_tmp=
+claude_tmp=
 cleanup() {
-	rm -f "$home_tmp" "$codex_tmp" "$claude_tmp"
+	[ -z "$codex_tmp" ] || rm -f -- "$codex_tmp"
+	[ -z "$claude_tmp" ] || rm -f -- "$claude_tmp"
+	rm -rf -- "$work"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
-# Prepare every adapter before replacing any active configuration. A permission
-# failure therefore leaves the previous installation intact.
-write_adapter "$home_tmp" '目录'
-write_adapter "$codex_tmp" 'Codex '
-write_adapter "$claude_tmp" 'Claude '
+{
+	printf '%s\n\n' "$start"
+	cat "$repo_dir/bootstrap.md"
+	printf '\n## 按需查阅（这里的路径不是自动导入）\n\n'
+	printf -- '- 协作风格、连续性和来源：`%s/identity.md`\n' "$source_dir"
+	printf -- '- 兼容性、工作区保护、验证或授权边界：`%s/engineering-contract.md`\n' "$source_dir"
+	printf -- '- 跨模块、复杂排查、高风险实施或交接：`%s/engineering-workflow.md`\n' "$source_dir"
+	printf '\n%s\n' "$end"
+} >"$work/managed"
 
-for target in "$home_target" "$codex_target" "$claude_target"; do
-	if [ -f "$target" ]; then
-		relative=${target#"$HOME"/}
-		mkdir -p "$backup_dir/$(dirname -- "$relative")"
-		cp -p "$target" "$backup_dir/$relative"
+prepare() {
+	target=$1
+	rendered=$2
+	if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+		fail "not a regular instruction file: $target"
 	fi
-done
+	if [ ! -f "$target" ]; then
+		cp "$work/managed" "$rendered"
+		return
+	fi
 
-mv "$home_tmp" "$home_target"
-mv "$codex_tmp" "$codex_target"
-mv "$claude_tmp" "$claude_target"
-trap - EXIT HUP INT TERM
+	# The old installer owned the whole file, including text after its markers.
+	# It cannot be removed mechanically without risking local edits.
+	if grep -Fq 'yuanshi233-bootstrap:start' "$target"; then
+		fail "legacy entry requires manual migration: $target (see README)"
+	fi
 
-printf 'Installed yuanshi233 adapters.\n'
-printf 'Backups: %s\n' "$backup_dir"
+	# Replace exactly one complete, line-delimited managed block. Preserve
+	# every other text line, including blank lines and user instructions.
+	# BINMODE keeps CR bytes outside the managed block on Git for Windows.
+	if ! awk -v BINMODE=3 -v begin="$start" -v end="$end" '
+		FNR == NR { block = block $0 "\n"; next }
+		{
+			has_content = 1
+			line = $0
+			sub(/\r$/, "", line)
+			if (FNR == 1) sub(/^\357\273\277/, "", line)
+			if (line == begin) {
+				if (seen++) { bad = 1; exit 1 }
+				if (FNR == 1 && $0 ~ /^\357\273\277/) printf "\357\273\277"
+				printf "%s", block
+				inside = 1
+			} else if (line == end) {
+				if (!inside) { bad = 1; exit 1 }
+				inside = 0
+			} else if (!inside) {
+				print
+			}
+		}
+		END {
+			if (bad || inside) exit 1
+			if (!seen) {
+				if (has_content) print ""
+				printf "%s", block
+			}
+		}
+	' "$work/managed" "$target" >"$rendered"; then
+		fail "malformed or duplicate managed markers: $target"
+	fi
+}
+
+prepare "$codex_target" "$work/codex"
+prepare "$claude_target" "$work/claude"
+
+codex_changed=0
+claude_changed=0
+cmp -s "$work/codex" "$codex_target" || codex_changed=1
+cmp -s "$work/claude" "$claude_target" || claude_changed=1
+
+if [ "$codex_changed$claude_changed" = 00 ]; then
+	printf 'Claude Code and Codex instructions are current.\n'
+	exit 0
+fi
+if [ "$mode" = check ]; then
+	[ "$codex_changed" = 0 ] || printf 'stale or missing: %s\n' "$codex_target" >&2
+	[ "$claude_changed" = 0 ] || printf 'stale or missing: %s\n' "$claude_target" >&2
+	exit 1
+fi
+
+# Stage both outputs on their target filesystems before replacing either file.
+if [ "$codex_changed" = 1 ]; then
+	mkdir -p -- "$codex_dir"
+	codex_tmp=$(mktemp "$codex_target.tmp.XXXXXX")
+	cp "$work/codex" "$codex_tmp"
+fi
+if [ "$claude_changed" = 1 ]; then
+	mkdir -p -- "$claude_dir"
+	claude_tmp=$(mktemp "$claude_target.tmp.XXXXXX")
+	cp "$work/claude" "$claude_tmp"
+fi
+
+if { [ "$codex_changed" = 1 ] && [ -f "$codex_target" ]; } ||
+   { [ "$claude_changed" = 1 ] && [ -f "$claude_target" ]; }; then
+	mkdir -p "$repo_dir/.local-backups"
+	backup=$(mktemp -d "$repo_dir/.local-backups/$(date '+%Y%m%d-%H%M%S').XXXXXX")
+	if [ "$codex_changed" = 1 ] && [ -f "$codex_target" ]; then
+		mkdir "$backup/.codex"
+		cp -p -- "$codex_target" "$backup/.codex/AGENTS.md"
+	fi
+	if [ "$claude_changed" = 1 ] && [ -f "$claude_target" ]; then
+		mkdir "$backup/.claude"
+		cp -p -- "$claude_target" "$backup/.claude/CLAUDE.md"
+	fi
+	printf 'Backups: %s\n' "$backup"
+fi
+
+[ "$codex_changed" = 0 ] || mv -f -- "$codex_tmp" "$codex_target"
+[ "$claude_changed" = 0 ] || mv -f -- "$claude_tmp" "$claude_target"
+printf 'Installed Claude Code and Codex instructions. Start new sessions to load them.\n'

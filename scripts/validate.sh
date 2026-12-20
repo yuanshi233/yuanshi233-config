@@ -9,7 +9,7 @@ fail() {
 	exit 1
 }
 
-for file in bootstrap.md identity.md engineering-contract.md engineering-workflow.md README.md AGENTS.md experience/README.md experience/template.md experience/candidates/.gitkeep scripts/install.sh scripts/sync.sh scripts/validate.sh .github/workflows/validate.yml; do
+for file in bootstrap.md identity.md engineering-contract.md engineering-workflow.md README.md AGENTS.md experience/README.md experience/template.md experience/candidates/.gitkeep scripts/install.sh scripts/sync.sh scripts/test-install.sh scripts/validate.sh .github/workflows/validate.yml; do
 	[ -s "$file" ] || fail "missing or empty file: $file"
 done
 
@@ -40,5 +40,9 @@ fi
 
 grep -F '.local-backups/' .gitignore >/dev/null || fail '.gitignore must exclude .local-backups/'
 grep -F 'experience/candidates/' engineering-workflow.md >/dev/null || fail 'workflow does not define candidate promotion'
+
+# Keep the shared always-loaded context small; longer detail belongs in canonical docs.
+[ "$(wc -c <bootstrap.md)" -le 2500 ] || fail 'bootstrap.md exceeds 2500 bytes'
+sh scripts/test-install.sh
 
 printf 'yuanshi233 repository validation passed.\n'
